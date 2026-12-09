@@ -4,7 +4,8 @@ import React, {
   useContext,
   useState,
   useEffect,
-  useRef
+  useRef,
+  useCallback
 } from 'react'
 
 import api from '../api/axios'
@@ -14,9 +15,241 @@ const GymDataContext = createContext(null)
 
 export const initialComplaints = []
 
+// Reusable Date Formatters
+
+const dateFormatter = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Karachi',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit'
+})
+
+const timeFormatter = new Intl.DateTimeFormat('en-PK', {
+  timeZone: 'Asia/Karachi',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: true
+})
+
+// Format Date
+
+function formatDate(date) {
+
+  if (!date) return ''
+
+  if (
+    typeof date === 'string' &&
+    /^\d{4}-\d{2}-\d{2}$/.test(date)
+  ) {
+
+    return date
+
+  }
+
+  const value = new Date(date)
+
+  if (Number.isNaN(value.getTime())) return ''
+
+  const parts = dateFormatter.formatToParts(value)
+
+  const year = parts.find(
+    part => part.type === 'year'
+  ).value
+
+  const month = parts.find(
+    part => part.type === 'month'
+  ).value
+
+  const day = parts.find(
+    part => part.type === 'day'
+  ).value
+
+  return `${year}-${month}-${day}`
+
+}
+
+// Format Time
+
+function formatTime(date) {
+
+  if (!date) return ''
+
+  const value = new Date(date)
+
+  if (Number.isNaN(value.getTime())) return ''
+
+  return timeFormatter.format(value)
+
+}
+
+// Normalize MongoDB IDs
+
+function normalizeItem(item) {
+
+  return {
+    ...item,
+    id: item._id || item.id
+  }
+
+}
+
+// Normalize Member
+
+function normalizeMember(member) {
+
+  return {
+    ...member,
+
+    id: member._id || member.id,
+
+    planId: member.plan?._id || member.plan,
+
+    plan:
+      typeof member.plan === 'object'
+        ? member.plan?.name || 'No Plan'
+        : member.plan || 'No Plan',
+
+    joining: formatDate(member.joining),
+
+    expiry: formatDate(member.expiry),
+
+    status:
+      member.status === 'Active' &&
+      member.expiry &&
+      new Date(member.expiry).getTime() <= Date.now()
+        ? 'Expired'
+        : member.status
+  }
+
+}
+
+// Normalize Payment
+
+function normalizePayment(payment) {
+
+  return {
+    ...payment,
+
+    id: payment._id || payment.id,
+
+    date: formatDate(payment.date)
+  }
+
+}
+
+// Normalize Attendance
+
+function normalizeAttendance(record) {
+
+  return {
+    ...record,
+
+    id: record._id || record.id,
+
+    date: formatDate(record.date),
+
+    checkIn: formatTime(record.checkIn),
+
+    checkOut: formatTime(record.checkOut)
+  }
+
+}
+
+// Normalize Complaint
+
+function normalizeComplaint(complaint) {
+
+  return {
+    ...complaint,
+
+    id: complaint._id || complaint.id,
+
+    date: formatDate(complaint.date),
+
+    updatedAt: complaint.updatedAt || ''
+  }
+
+}
+
+// Fetch All Pages From Backend
+
+async function fetchAllPages(url, key, signal) {
+
+  const records = []
+
+  let page = 1
+
+  let totalPages = 1
+
+  do {
+
+    const res = await api.get(url, {
+
+      signal,
+
+      params: {
+        page,
+        limit: 50
+      }
+
+    })
+
+    if (!res.data?.success) {
+
+      throw new Error(
+        res.data?.message || `Unable to load ${key}`
+      )
+
+    }
+
+    if (!Array.isArray(res.data[key])) {
+
+      throw new Error(`Invalid ${key} response`)
+
+    }
+
+    records.push(...res.data[key])
+
+    totalPages = Number(
+      res.data.totalPages ?? 1
+    )
+
+    if (
+      !Number.isSafeInteger(totalPages) ||
+      totalPages < 0 ||
+      totalPages > 100000
+    ) {
+
+      throw new Error('Invalid pagination response')
+
+    }
+
+    page += 1
+
+  } while (page <= totalPages)
+
+  return records
+
+}
+
+// Gym Data Provider
+
 export function GymDataProvider({ children }) {
 
   const { user } = useAuth()
+
+  const currentUserId =
+    user?.id || user?._id || null
+
+  const role = user?.role || 'guest'
+
+  const isAdmin = role === 'admin'
+
+  const sessionKey = currentUserId
+    ? `${currentUserId}:${role}`
+    : 'guest'
+
+  // State
 
   const [members, setMembers] = useState([])
 
@@ -34,372 +267,339 @@ export function GymDataProvider({ children }) {
 
   const [error, setError] = useState('')
 
-  const [loadedUserId, setLoadedUserId] = useState(null)
+  const [errors, setErrors] = useState({})
+
+  const [loadingSections, setLoadingSections] =
+    useState({})
+
+  const [loadedSession, setLoadedSession] =
+    useState(null)
+
+  // Request Protection
 
   const requestId = useRef(0)
 
-  const currentUserId = user?.id || null
+  const activeRequest = useRef(null)
 
-  const isAdmin = user?.role === 'admin'
+  const abortRef = useRef(null)
 
-  // Format Date
-
-  function formatDate(date) {
-
-    if (!date) return ''
-
-    if (/^\d{4}-\d{2}-\d{2}$/.test(date)) {
-
-      return date
-
-    }
-
-    const value = new Date(date)
-
-    if (Number.isNaN(value.getTime())) return ''
-
-    const parts = new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'Asia/Karachi',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit'
-    }).formatToParts(value)
-
-    const year = parts.find(
-      part => part.type === 'year'
-    ).value
-
-    const month = parts.find(
-      part => part.type === 'month'
-    ).value
-
-    const day = parts.find(
-      part => part.type === 'day'
-    ).value
-
-    return `${year}-${month}-${day}`
-
-  }
-
-  // Format Time
-
-  function formatTime(date) {
-
-    if (!date) return ''
-
-    return new Date(date).toLocaleTimeString('en-PK', {
-      timeZone: 'Asia/Karachi',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: true
-    })
-
-  }
-
-  // Normalize MongoDB IDs
-
-  function normalizeItem(item) {
-
-    return {
-      ...item,
-      id: item._id || item.id
-    }
-
-  }
-
-  // Normalize Member
-
-  function normalizeMember(member) {
-
-    return {
-      ...member,
-
-      id: member._id || member.id,
-
-      planId: member.plan?._id || member.plan,
-
-      plan:
-        typeof member.plan === 'object'
-          ? member.plan?.name || 'No Plan'
-          : member.plan || 'No Plan',
-
-      joining: formatDate(member.joining),
-
-      expiry: formatDate(member.expiry),
-
-      status:
-        member.status === 'Active' &&
-        new Date(member.expiry).getTime() <= Date.now()
-          ? 'Expired'
-          : member.status
-    }
-
-  }
-
-  // Normalize Payment
-
-  function normalizePayment(payment) {
-
-    return {
-      ...payment,
-
-      id: payment._id || payment.id,
-
-      date: formatDate(payment.date)
-    }
-
-  }
-
-  // Normalize Attendance
-
-  function normalizeAttendance(record) {
-
-    return {
-      ...record,
-
-      id: record._id || record.id,
-
-      date: formatDate(record.date),
-
-      checkIn: formatTime(record.checkIn),
-
-      checkOut: formatTime(record.checkOut)
-    }
-
-  }
-
-  // Normalize Complaint
-
-  function normalizeComplaint(complaint) {
-
-    return {
-      ...complaint,
-
-      id: complaint._id || complaint.id,
-
-      date: formatDate(complaint.date),
-
-      updatedAt: complaint.updatedAt || ''
-    }
-
-  }
-
-  // Fetch All Pages From Backend
-
-  async function fetchAllPages(url, key) {
-
-    const records = []
-
-    let page = 1
-
-    let totalPages = 1
-
-    do {
-
-      const res = await api.get(url, {
-        params: {
-          page,
-          limit: 50
-        }
-      })
-
-      if (!res.data.success) {
-
-        throw new Error(
-          res.data.message || `Unable to load ${key}`
-        )
-
-      }
-
-      records.push(...(res.data[key] || []))
-
-      totalPages = Number(res.data.totalPages || 1)
-
-      page += 1
-
-    } while (page <= totalPages)
-
-    return records
-
-  }
+  const sessionRef = useRef(null)
 
   // Clear Previous Account Data
 
-  function clearData() {
+  const clearData = useCallback(() => {
 
     setMembers([])
+
     setPayments([])
+
     setAttendance([])
+
     setPlans([])
+
     setTrainers([])
+
     setComplaints([])
-    setLoadedUserId(null)
 
-  }
-
-  // Load Backend Data
-
-  async function refreshData() {
-
-    const currentRequest = ++requestId.current
-
-    setLoading(true)
+    setErrors({})
 
     setError('')
 
-    try {
+    setLoadingSections({})
 
-      // Admin Data
+    setLoadedSession(null)
 
-      if (user?.role === 'admin') {
+  }, [])
 
-        const [
-          memberRecords,
-          paymentRecords,
-          attendanceRecords,
-          planRecords,
-          trainerRecords,
-          complaintRecords
-        ] = await Promise.all([
+  // Load Backend Data
 
-          fetchAllPages('/members', 'members'),
+  const refreshData = useCallback(
+    async (options = {}) => {
 
-          fetchAllPages('/payments', 'payments'),
+      const force = options?.force === true
 
-          fetchAllPages('/attendance', 'attendance'),
+      if (sessionRef.current !== sessionKey) {
 
-          fetchAllPages('/plans/admin', 'plans'),
+        return false
 
-          fetchAllPages('/trainers/admin', 'trainers'),
+      }
 
-          fetchAllPages('/complaints', 'complaints')
+      // Reuse Existing Request
 
-        ])
+      if (
+        activeRequest.current &&
+        !force
+      ) {
 
-        if (currentRequest !== requestId.current) {
+        return activeRequest.current
 
-          return false
+      }
 
-        }
+      // Cancel Previous Request
 
-        setMembers(
-          memberRecords.map(normalizeMember)
-        )
+      abortRef.current?.abort()
 
-        setPayments(
-          paymentRecords.map(normalizePayment)
-        )
+      const controller = new AbortController()
 
-        setAttendance(
-          attendanceRecords.map(normalizeAttendance)
-        )
+      abortRef.current = controller
 
-        setPlans(
-          planRecords.map(normalizeItem)
-        )
+      const currentRequest = ++requestId.current
 
-        setTrainers(
-          trainerRecords.map(normalizeItem)
-        )
+      const isCurrentRequest = () =>
 
-        setComplaints(
-          complaintRecords.map(normalizeComplaint)
-        )
+        !controller.signal.aborted &&
 
-      } else {
+        currentRequest === requestId.current &&
 
-        // Public Plans and Trainers
+        sessionRef.current === sessionKey
 
-        const [
-          planRecords,
-          trainerRecords
-        ] = await Promise.all([
+      setLoading(true)
 
-          fetchAllPages('/plans', 'plans'),
+      setError('')
 
-          fetchAllPages('/trainers', 'trainers')
+      setErrors({})
 
-        ])
+      setLoadedSession(sessionKey)
 
-        if (currentRequest !== requestId.current) {
+      // Configure Required Endpoints
 
-          return false
+      const tasks = isAdmin
+        ? [
 
-        }
+          {
+            key: 'members',
+            url: '/members',
+            setter: setMembers,
+            normalize: normalizeMember
+          },
 
-        setMembers([])
-        setPayments([])
-        setAttendance([])
-        setComplaints([])
+          {
+            key: 'payments',
+            url: '/payments',
+            setter: setPayments,
+            normalize: normalizePayment
+          },
 
-        setPlans(
-          planRecords.map(normalizeItem)
-        )
+          {
+            key: 'attendance',
+            url: '/attendance',
+            setter: setAttendance,
+            normalize: normalizeAttendance
+          },
 
-        setTrainers(
-          trainerRecords.map(normalizeItem)
-        )
+          {
+            key: 'plans',
+            url: '/plans/admin',
+            setter: setPlans,
+            normalize: normalizeItem
+          },
 
-        // Logged-in Member's Own Complaints
+          {
+            key: 'trainers',
+            url: '/trainers/admin',
+            setter: setTrainers,
+            normalize: normalizeItem
+          },
 
-        if (user?.role === 'member') {
+          {
+            key: 'complaints',
+            url: '/complaints',
+            setter: setComplaints,
+            normalize: normalizeComplaint
+          }
 
-          const complaintRecords = await fetchAllPages(
-            '/complaints/my-complaints',
-            'complaints'
+        ]
+        : [
+
+          {
+            key: 'plans',
+            url: '/plans',
+            setter: setPlans,
+            normalize: normalizeItem
+          },
+
+          {
+            key: 'trainers',
+            url: '/trainers',
+            setter: setTrainers,
+            normalize: normalizeItem
+          }
+
+        ]
+
+      // Member's Own Complaints
+
+      if (role === 'member') {
+
+        tasks.push({
+
+          key: 'complaints',
+
+          url: '/complaints/my-complaints',
+
+          setter: setComplaints,
+
+          normalize: normalizeComplaint
+
+        })
+
+      }
+
+      const pendingSections = {}
+
+      for (const task of tasks) {
+
+        pendingSections[task.key] = true
+
+      }
+
+      setLoadingSections(pendingSections)
+
+      // Load Each Section Independently
+
+      async function loadSection(task) {
+
+        try {
+
+          const records = await fetchAllPages(
+
+            task.url,
+
+            task.key,
+
+            controller.signal
+
           )
 
-          if (currentRequest !== requestId.current) {
+          if (!isCurrentRequest()) {
 
             return false
 
           }
 
-          setComplaints(
-            complaintRecords.map(normalizeComplaint)
+          task.setter(
+            records.map(task.normalize)
           )
+
+          return true
+
+        } catch (error) {
+
+          if (!isCurrentRequest()) {
+
+            return false
+
+          }
+
+          const message =
+
+            error.response?.data?.message ||
+
+            error.message ||
+
+            `Unable to load ${task.key}`
+
+          setErrors(previous => ({
+
+            ...previous,
+
+            [task.key]: message
+
+          }))
+
+          return false
+
+        } finally {
+
+          if (isCurrentRequest()) {
+
+            setLoadingSections(previous => ({
+
+              ...previous,
+
+              [task.key]: false
+
+            }))
+
+          }
 
         }
 
       }
 
-      if (currentRequest === requestId.current) {
+      // Parallel Data Loading
 
-        setLoadedUserId(currentUserId)
+      const operation = (async () => {
 
-      }
+        try {
 
-      return true
+          const results = await Promise.allSettled(
 
-    } catch (error) {
+            tasks.map(loadSection)
 
-      if (currentRequest === requestId.current) {
+          )
 
-        setError(
-          error.response?.data?.message ||
-          error.message ||
-          'Unable to load gym data'
-        )
+          if (!isCurrentRequest()) {
 
-      }
+            return false
 
-      return false
+          }
 
-    } finally {
+          const failedSections = tasks.filter(
 
-      if (currentRequest === requestId.current) {
+            (_, index) =>
 
-        setLoading(false)
+              results[index].status === 'rejected' ||
 
-      }
+              results[index].value !== true
 
-    }
+          )
 
-  }
+          if (failedSections.length > 0) {
+
+            setError(
+
+              `Unable to load: ${failedSections
+                .map(task => task.key)
+                .join(', ')}`
+
+            )
+
+          }
+
+          return failedSections.length === 0
+
+        } finally {
+
+          if (isCurrentRequest()) {
+
+            setLoading(false)
+
+            activeRequest.current = null
+
+            abortRef.current = null
+
+          }
+
+        }
+
+      })()
+
+      activeRequest.current = operation
+
+      return operation
+
+    },
+
+    [sessionKey, isAdmin, role]
+
+  )
 
   // Load Data After Login or Logout
 
   useEffect(() => {
+
+    sessionRef.current = sessionKey
 
     clearData()
 
@@ -409,9 +609,17 @@ export function GymDataProvider({ children }) {
 
       requestId.current += 1
 
+      abortRef.current?.abort()
+
+      abortRef.current = null
+
+      activeRequest.current = null
+
+      sessionRef.current = null
+
     }
 
-  }, [user?.id, user?.role])
+  }, [sessionKey, clearData, refreshData])
 
   // Approve Payment
 
@@ -420,8 +628,11 @@ export function GymDataProvider({ children }) {
     if (!isAdmin) {
 
       return {
+
         success: false,
+
         message: 'Admin access required.'
+
       }
 
     }
@@ -429,7 +640,9 @@ export function GymDataProvider({ children }) {
     try {
 
       const res = await api.patch(
+
         `/payments/${paymentId}/approve`
+
       )
 
       if (!res.data.success) {
@@ -438,24 +651,36 @@ export function GymDataProvider({ children }) {
 
       }
 
-      const refreshed = await refreshData()
+      const refreshed = await refreshData({
+        force: true
+      })
 
       return {
+
         ...res.data,
+
         refreshed,
+
         message: refreshed
+
           ? 'Payment approved and membership activated successfully.'
+
           : 'Payment approved. Please refresh the admin data.'
+
       }
 
     } catch (error) {
 
       return {
+
         success: false,
 
         message:
+
           error.response?.data?.message ||
+
           'Unable to approve payment.'
+
       }
 
     }
@@ -469,8 +694,11 @@ export function GymDataProvider({ children }) {
     if (!isAdmin) {
 
       return {
+
         success: false,
+
         message: 'Admin access required.'
+
       }
 
     }
@@ -478,15 +706,20 @@ export function GymDataProvider({ children }) {
     try {
 
       const res = await api.patch(
+
         `/payments/${paymentId}/reject`,
+
         {
           reason
         }
+
       )
 
       if (res.data.success) {
 
-        await refreshData()
+        await refreshData({
+          force: true
+        })
 
       }
 
@@ -495,11 +728,15 @@ export function GymDataProvider({ children }) {
     } catch (error) {
 
       return {
+
         success: false,
 
         message:
+
           error.response?.data?.message ||
+
           'Unable to reject payment.'
+
       }
 
     }
@@ -513,8 +750,11 @@ export function GymDataProvider({ children }) {
     if (!user) {
 
       return {
+
         success: false,
+
         message: 'Please login first.'
+
       }
 
     }
@@ -522,12 +762,15 @@ export function GymDataProvider({ children }) {
     try {
 
       const body = {
+
         planId: paymentData.planId,
 
         method: paymentData.method,
 
         transactionReference:
+
           paymentData.transactionReference || ''
+
       }
 
       if (isAdmin) {
@@ -537,13 +780,18 @@ export function GymDataProvider({ children }) {
       }
 
       const res = await api.post(
+
         '/payments',
+
         body
+
       )
 
       if (res.data.success) {
 
-        await refreshData()
+        await refreshData({
+          force: true
+        })
 
       }
 
@@ -552,11 +800,15 @@ export function GymDataProvider({ children }) {
     } catch (error) {
 
       return {
+
         success: false,
 
         message:
+
           error.response?.data?.message ||
+
           'Unable to submit payment.'
+
       }
 
     }
@@ -567,11 +819,14 @@ export function GymDataProvider({ children }) {
 
   async function submitComplaint(complaintData) {
 
-    if (user?.role !== 'member') {
+    if (role !== 'member') {
 
       return {
+
         success: false,
+
         message: 'Member access required.'
+
       }
 
     }
@@ -579,8 +834,11 @@ export function GymDataProvider({ children }) {
     try {
 
       const res = await api.post(
+
         '/complaints',
+
         {
+
           subject: complaintData.subject,
 
           description: complaintData.description,
@@ -588,12 +846,16 @@ export function GymDataProvider({ children }) {
           category: complaintData.category,
 
           priority: complaintData.priority
+
         }
+
       )
 
       if (res.data.success) {
 
-        await refreshData()
+        await refreshData({
+          force: true
+        })
 
       }
 
@@ -602,11 +864,15 @@ export function GymDataProvider({ children }) {
     } catch (error) {
 
       return {
+
         success: false,
 
         message:
+
           error.response?.data?.message ||
+
           'Unable to submit complaint.'
+
       }
 
     }
@@ -616,16 +882,23 @@ export function GymDataProvider({ children }) {
   // Update Complaint
 
   async function updateComplaint(
+
     complaintId,
+
     status,
+
     response
+
   ) {
 
     if (!isAdmin) {
 
       return {
+
         success: false,
+
         message: 'Admin access required.'
+
       }
 
     }
@@ -633,16 +906,24 @@ export function GymDataProvider({ children }) {
     try {
 
       const res = await api.patch(
+
         `/complaints/${complaintId}`,
+
         {
+
           status,
+
           response
+
         }
+
       )
 
       if (res.data.success) {
 
-        await refreshData()
+        await refreshData({
+          force: true
+        })
 
       }
 
@@ -651,20 +932,25 @@ export function GymDataProvider({ children }) {
     } catch (error) {
 
       return {
+
         success: false,
 
         message:
+
           error.response?.data?.message ||
+
           'Unable to update complaint.'
+
       }
 
     }
 
   }
 
-  // Prevent Previous Account Data From Appearing
+  // Protect Previous Account Data
 
-  const dataReady = loadedUserId === currentUserId
+  const dataReady =
+    loadedSession === sessionKey
 
   const visibleComplaints =
     dataReady ? complaints : []
@@ -673,7 +959,7 @@ export function GymDataProvider({ children }) {
 
   function getMemberComplaints(memberId) {
 
-    if (user?.role === 'member') {
+    if (role === 'member') {
 
       return visibleComplaints
 
@@ -682,37 +968,49 @@ export function GymDataProvider({ children }) {
     if (!isAdmin) return []
 
     return visibleComplaints.filter(
-      complaint => complaint.memberId === memberId
+
+      complaint =>
+
+        complaint.memberId === memberId
+
     )
 
   }
 
+  // Context Provider
+
   return (
 
     <GymDataContext.Provider
+
       value={{
 
         members:
+
           isAdmin && dataReady ? members : [],
 
         setMembers,
 
         payments:
+
           isAdmin && dataReady ? payments : [],
 
         setPayments,
 
         attendance:
+
           isAdmin && dataReady ? attendance : [],
 
         setAttendance,
 
         plans:
+
           dataReady ? plans : [],
 
         setPlans,
 
         trainers:
+
           dataReady ? trainers : [],
 
         setTrainers,
@@ -733,11 +1031,36 @@ export function GymDataProvider({ children }) {
 
         refreshData,
 
-        loading,
+        loading: !dataReady || loading,
 
-        error
+        error: dataReady ? error : '',
+
+        errors: dataReady ? errors : {},
+
+        loadingSections:
+
+          dataReady ? loadingSections : {},
+
+        plansLoading:
+
+          !dataReady ||
+          Boolean(loadingSections.plans),
+
+        trainersLoading:
+
+          !dataReady ||
+          Boolean(loadingSections.trainers),
+
+        plansError:
+
+          dataReady ? errors.plans || '' : '',
+
+        trainersError:
+
+          dataReady ? errors.trainers || '' : ''
 
       }}
+
     >
 
       {children}
@@ -748,6 +1071,8 @@ export function GymDataProvider({ children }) {
 
 }
 
+// Custom Hook
+
 export function useGymData() {
 
   const context = useContext(GymDataContext)
@@ -755,7 +1080,9 @@ export function useGymData() {
   if (!context) {
 
     throw new Error(
+
       'useGymData must be used inside GymDataProvider'
+
     )
 
   }
